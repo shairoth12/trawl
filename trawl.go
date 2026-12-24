@@ -1,13 +1,14 @@
-// Package trawl provides static analysis for detecting external service calls
-// reachable from a given entry point function.
+// Package trawl defines the types of trawl's JSON output and YAML config.
+//
+// Use it to decode the output of the trawl command or to build a config
+// file. The analysis itself is run by the trawl command; this package has
+// no analysis API. docs/OUTPUT-FORMAT.md describes which output changes
+// a minor release may make.
 package trawl
-
-import (
-	"strings"
-)
 
 // ServiceType identifies the category of an external service matched by an indicator.
 // User-defined service types can be expressed as ServiceType("CUSTOM").
+// The set is open: consumers must accept values not listed here.
 type ServiceType string
 
 // Built-in service type constants.
@@ -28,13 +29,16 @@ const (
 // All duration fields are wall-clock milliseconds measured during the run.
 // Stats is only populated when the --stats flag is provided.
 type AnalysisStats struct {
-	PackagesLoaded int   `json:"packages_loaded"`  // total packages loaded transitively
-	CallGraphNodes int   `json:"call_graph_nodes"` // total functions in the call graph
-	CallGraphEdges int   `json:"call_graph_edges"` // total call sites in the call graph
-	NodesVisited   int   `json:"nodes_visited"`    // unique functions entered during DFS
-	EdgesExamined  int   `json:"edges_examined"`   // total edges considered during DFS (including skipped)
-	LoadDurationMs int64 `json:"load_duration_ms"` // milliseconds spent loading packages
-	WalkDurationMs int64 `json:"walk_duration_ms"` // milliseconds spent walking the call graph
+	PackagesLoaded     int   `json:"packages_loaded"`     // total packages loaded transitively
+	PackagesAnalyzed   int   `json:"packages_analyzed"`   // packages whose function bodies were built
+	DependencyPackages int   `json:"dependency_packages"` // non-initial packages auto-selected for bodies
+	CallGraphNodes     int   `json:"call_graph_nodes"`    // total functions in the call graph
+	CallGraphEdges     int   `json:"call_graph_edges"`    // total call sites in the call graph
+	NodesVisited       int   `json:"nodes_visited"`       // functions entered during DFS
+	EdgesExamined      int   `json:"edges_examined"`      // total edges considered during DFS (including skipped)
+	UnresolvedInvokes  int   `json:"unresolved_invokes"`  // interface call sites with no concrete callee (stdlib/ubiquitous excluded)
+	LoadDurationMs     int64 `json:"load_duration_ms"`    // milliseconds spent loading packages
+	WalkDurationMs     int64 `json:"walk_duration_ms"`    // milliseconds spent walking the call graph
 }
 
 // Result holds the analysis output for a single entry point function.
@@ -46,15 +50,6 @@ type Result struct {
 	Stats         *AnalysisStats `json:"stats,omitempty"`
 }
 
-// NewResult returns a Result with ExternalCalls initialized to a non-nil empty slice.
-func NewResult(entryPoint, pkg string) Result {
-	return Result{
-		EntryPoint:    entryPoint,
-		Package:       pkg,
-		ExternalCalls: []ExternalCall{},
-	}
-}
-
 // ExternalCall describes a single detected call to an external service reachable from the entry point.
 type ExternalCall struct {
 	ServiceType    ServiceType `json:"service_type"`     // matched service label, e.g. ServiceTypeRedis
@@ -63,85 +58,37 @@ type ExternalCall struct {
 	File           string      `json:"file"`             // source file containing the call site
 	Line           int         `json:"line"`             // line number of the call site
 	CallChain      []string    `json:"call_chain"`       // ordered function names from entry point to call site; never nil in valid results
-	ResolvedVia    string      `json:"resolved_via"`     // how the call was discovered: direct, mock_inference, cross_module_inference
-	Confidence     string      `json:"confidence"`       // reliability of the detection: high, medium, low
+	ResolvedVia    ResolvedVia `json:"resolved_via"`     // how the call was discovered
+	Confidence     Confidence  `json:"confidence"`       // reliability of the detection
 	ShortFunction  string      `json:"short_function"`   // Function with module paths and generic type params stripped
 	ShortCallChain []string    `json:"short_call_chain"` // CallChain with module paths and generic type params stripped
 }
 
-// ResolvedVia values describe how an external call was discovered.
+// ResolvedVia describes how an external call was discovered.
+// The set is open: a minor release may add values, so consumers must accept
+// unknown ones (Confidence tells how far to trust such a record).
+type ResolvedVia string
+
+// ResolvedVia values.
 const (
-	ResolvedViaDirect               = "direct"
-	ResolvedViaMockInference        = "mock_inference"
-	ResolvedViaCrossModuleInference = "cross_module_inference"
+	ResolvedViaDirect               ResolvedVia = "direct"
+	ResolvedViaMockInference        ResolvedVia = "mock_inference"
+	ResolvedViaCrossModuleInference ResolvedVia = "cross_module_inference"
+	ResolvedViaCrossModuleTrace     ResolvedVia = "cross_module_trace" // dependency body walked to a backend; attributed to the module-side call
+	ResolvedViaInterfaceDispatch    ResolvedVia = "interface_dispatch" // interface call with no concrete callee, classified by the interface's package
 )
 
-// Confidence values indicate the reliability of a detection.
+// Confidence indicates the reliability of a detection.
+// The set is closed: it is always one of the constants below, and adding a
+// level would be a major version change.
+type Confidence string
+
+// Confidence values, from most to least reliable.
 const (
-	ConfidenceHigh   = "high"
-	ConfidenceMedium = "medium"
-	ConfidenceLow    = "low"
+	ConfidenceHigh   Confidence = "high"
+	ConfidenceMedium Confidence = "medium"
+	ConfidenceLow    Confidence = "low"
 )
-
-// ShortenName strips module path prefixes and generic type parameters from
-// a fully-qualified Go SSA function name, producing a concise form suitable
-// for LLM consumption.
-//
-// Examples:
-//
-//	"github.com/foo/bar.Get"                          → "Get"
-//	"(*github.com/foo/bar.Client).Do"                 → "(*Client).Do"
-//	"github.com/foo/bar.Cache[github.com/a/b.T].Set"  → "Cache.Set"
-func ShortenName(s string) string {
-	s = stripGenericParams(s)
-
-	lastSlash := strings.LastIndex(s, "/")
-	if lastSlash == -1 {
-		return s
-	}
-
-	dotAfterSlash := strings.IndexByte(s[lastSlash:], '.')
-	if dotAfterSlash == -1 {
-		return s
-	}
-
-	// Preserve prefix characters before the package path, e.g. "(*".
-	pathStart := 0
-	for pathStart < lastSlash && (s[pathStart] == '(' || s[pathStart] == '*') {
-		pathStart++
-	}
-
-	prefix := s[:pathStart]
-	suffix := s[lastSlash+dotAfterSlash+1:]
-	return prefix + suffix
-}
-
-// stripGenericParams removes Go generic type parameter blocks ([...]) from s,
-// handling nested brackets. Iterative to handle strings with multiple
-// top-level bracket pairs without additional stack frames.
-func stripGenericParams(s string) string {
-	for {
-		start := strings.IndexByte(s, '[')
-		if start == -1 {
-			return s
-		}
-		depth := 0
-		for i := start; i < len(s); i++ {
-			switch s[i] {
-			case '[':
-				depth++
-			case ']':
-				depth--
-				if depth == 0 {
-					s = s[:start] + s[i+1:]
-					goto next
-				}
-			}
-		}
-		return s // unmatched '[', bail
-	next:
-	}
-}
 
 // Indicator maps an import path prefix to a named service type for detection purposes.
 // When SkipInternal is true, subpackages under /internal/ within the indicator prefix
